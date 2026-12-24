@@ -13,10 +13,13 @@ reclaim), earned adds only while a position is green, small profit banks
 at +80%/+180%/+360% with the remainder let run under a trailing stop,
 fast cuts on stop/flow-flip/creator-sell/reclaim failure, and a drawdown
 brake. The main gate is never loosened. Breadth is a separate sleeve:
-only while completed round trips trail a front-loaded pace curve to 24
-distinct mints, fixed 0.02 SOL quota probes (max 2 open, no adds, exit
-+8%/-7%/300 slots) cycle through the safest fresh mints (reserve 15-70,
-10+ buyers, low concentration, net-positive flow), stopping for good at
-24 round trips. End-of-window flattening closes everything.
+from 5% of the window, completed round trips plus open quota probes are
+paced against a front-loaded curve to 27 distinct mints, and fixed
+0.03 SOL quota probes (max 3 open, no adds, exit +8%/-7%/240 slots,
+0.9 SOL cumulative cap) cycle through moderately screened fresh mints
+(reserve 10-80, 7+ buyers, top <=30%, creator <=20%, net flow >= -0.1
+SOL), stopping for good at 27 round trips. While pace deficit exceeds
+2, main probes hold at most 3 of 5 slots, reserving 2 for the sleeve.
+End-of-window flattening closes everything.
 
 Run: `python3 main.py` (reads protocol messages on stdin).
