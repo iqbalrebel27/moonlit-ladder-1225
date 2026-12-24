@@ -8,12 +8,12 @@ carrying orders. Deterministic, stdlib only, no clock/random/network.
 Idea: only buy confirmed momentum that has pulled back and reclaimed,
 add size only after the position has earned it (green), bank small
 slices on the way up and let the rest run under a wide trailing stop,
-cut losers fast, and brake on drawdown. A time-paced round-trip quota
-(target ~32 distinct mints by window end) runs from the first slot:
-whenever completed round trips fall behind the pace curve, graded
-urgency loosens the gate for small fast quota probes on fresh active
-mints and rotates stale non-winner slots out, so the >=20 distinct
-mint guardrail is earned early instead of chased late.
+cut losers fast, and brake on drawdown. The main strategy's gate is
+never loosened. Breadth is a separate sleeve: only when completed
+round trips fall behind a pace curve to 24 distinct mints, tiny fixed
+0.02 SOL quota probes (max 2 open, no adds, exit +8%/-7%/300 slots)
+cycle through the safest fresh mints available, stopping for good at
+24 round trips — quota churn can no longer contaminate main sizing.
 """
 import sys
 import json
@@ -153,7 +153,7 @@ class Position:
         self.door_banked = False
         self.bought_lamports = 0
         self.quota = False       # small fast round-trip probe
-        self.quota_timeout = 400
+        self.quota_timeout = 300
 
 
 class Trader:
@@ -171,7 +171,6 @@ class Trader:
         self.buy_tokens = {}        # mint -> cumulative filled buy tokens
         self.sell_tokens = {}       # mint -> cumulative filled sell tokens
         self.quota_pending = {}     # mint -> timeout slots for quota probe
-        self.last_normal_probe = -10 ** 9
         self.last_quota_probe = -10 ** 9
         self.first_slot = None
         self.first_ts = None
@@ -381,10 +380,11 @@ class Trader:
                 del self.mints[name]
         flatten = prog >= 0.975
         stop_buys = prog >= 0.955
-        urgency = self._urgency(prog)
+        deficit = self._quota_deficit(prog)
         slots_full = len(self.account_pos) >= self.max_positions
 
         # ---- exits first ----
+        rotated = False
         for name in sorted(self.account_pos):
             if len(orders) >= self.max_orders:
                 break
@@ -403,12 +403,16 @@ class Trader:
             sell_frac = 0.0
             if flatten or (m and m.complete):
                 sell_frac = 1.0
-            elif pos.quota and (pnl >= 0.10 or pnl <= -0.09
+            elif pos.quota and (pnl >= 0.08 or pnl <= -0.07
                                 or slot - pos.entry_slot >= pos.quota_timeout):
                 sell_frac = 1.0                     # quota probe: fast RT
-            elif (slots_full and urgency >= 1
+            elif (slots_full and not rotated and not pos.quota
+                  and deficit > 6.0 and prog > 0.6
                   and slot - pos.entry_slot > 900 and pnl < 0.15):
-                sell_frac = 1.0                     # rotate stale slot out
+                # quota may take a slot only when pace is badly behind:
+                # close one stale non-winner, never a runner
+                sell_frac = 1.0
+                rotated = True
             elif m and m.real_reserve >= 81 * LAMPORTS:
                 sell_frac = 1.0
             elif m and m.real_reserve >= 76 * LAMPORTS and not pos.door_banked:
@@ -428,15 +432,11 @@ class Trader:
             elif pos.peak_price > 0 and price > 0 and pnl >= 0.35 \
                     and price <= pos.peak_price * 0.74:
                 sell_frac = 1.0                     # trailing let-run stop
-            elif slot - pos.entry_slot > (2_600 if urgency >= 1 else 6_000) \
-                    and pnl < 0.35:
-                sell_frac = 1.0                     # ordinary age cap
-            elif slot - pos.entry_slot > (1_400 if urgency >= 1 else 3_000) \
-                    and pnl < 0.12 and m and self._flow_weak(m, slot):
+            elif slot - pos.entry_slot > 9_000 and pnl < 0.4:
+                sell_frac = 1.0                     # v1 age cap
+            elif slot - pos.entry_slot > 4_500 and -0.13 < pnl < 0.15 \
+                    and m and self._flow_weak(m, slot):
                 sell_frac = 1.0                     # recycle dead slot
-            elif slot - pos.entry_slot > (1_800 if urgency >= 1 else 3_600) \
-                    and pnl < 0.05:
-                sell_frac = 1.0                     # flat too long
             else:
                 # bank small slices, keep the runner alive
                 ladder = ((0.80, 0.15), (1.80, 0.20), (3.60, 0.25))
@@ -468,7 +468,7 @@ class Trader:
             pos = self.positions.get(name)
             if not m or not pos or m.complete or cost <= 0 or pos.quota:
                 continue
-            if pos.adds >= 8 or slot - pos.last_add_slot < 10:
+            if pos.adds >= 11 or slot - pos.last_add_slot < 8:
                 continue
             if self._has_pending(name, "buy") or self._has_pending(name, "sell"):
                 continue
@@ -477,8 +477,6 @@ class Trader:
                 continue
             mark = tokens * price * 0.9875
             pnl = mark / cost - 1.0
-            if urgency >= 2 and pnl < 0.5:
-                continue      # behind pace: cash goes to fresh mints
             buy_flow, sell_flow, _ = m.flow(slot, 240)
             # earned adds: clearly green, or mildly green with surging flow
             if pnl < 0.12 and not (pnl >= 0.04 and buy_flow > sell_flow * 2.2):
@@ -498,17 +496,24 @@ class Trader:
                                "max_slippage_bps": 1800})
                 self.pending[cid] = (name, "buy", slot, want)
 
-        # ---- new probes: normal momentum + quota breadth ----
-        # Scan every slot while behind pace, every 2nd slot otherwise.
+        # ---- new probes: main strategy (v1 gate, never loosened) ----
+        # plus a separate quota sleeve that only runs behind pace.
         if open_count >= self.max_positions:
             return orders[:self.max_orders]
-        if urgency == 0 and slot % 2 != 0:
-            return orders[:self.max_orders]
-        tier = urgency
+        quota_active = deficit > 0.0 and len(self.rt_mints) < 24
 
         def place_quota():
             nonlocal open_count
-            if slot - self.last_quota_probe < (5 if urgency >= 3 else 20):
+            if not quota_active:
+                return
+            # quality over speed: space probes out, tighter only late
+            gap = 5 if (prog > 0.8 and deficit > 4.0) else 10
+            if slot - self.last_quota_probe < gap:
+                return
+            open_quota = sum(1 for n, p in self.positions.items()
+                             if p.quota and n in self.account_pos)
+            open_quota += len(self.quota_pending)
+            if open_quota >= 2:
                 return
             qcands = []
             for name in sorted(self.mints):
@@ -516,67 +521,69 @@ class Trader:
                         or self._has_pending(name, "buy")):
                     continue
                 m0 = self.mints[name]
-                if slot - m0.last_slot > 60 or len(m0.buyers) < 6:
+                if slot - m0.last_slot > 120 or len(m0.buyers) < 7:
                     continue
-                score = self._quota_score(m0, slot)
+                score = self._quota_score(m0, slot, prog)
                 if score is not None:
                     qcands.append((score, name))
+            if not qcands:
+                return          # no safe mint: wait, curve has time
             qcands.sort(key=lambda x: (-x[0], x[1]))
-            size = (0.0, 0.03, 0.05, 0.08)[urgency] * LAMPORTS
-            size = max(0.03 * LAMPORTS, size * size_scale)
             for _score, name in qcands:
                 if len(orders) >= self.max_orders:
                     break
-                if open_count >= self.max_positions:
+                if open_count >= self.max_positions or open_quota >= 2:
                     break
                 m = self.mints[name]
-                want = int(min(self.order_cap(m), size, self.cash * 0.20))
-                if want < 25_000_000:
+                # fixed tiny size, reserve cap still binds
+                want = int(min(self.order_cap(m), 20_000_000))
+                if want < 12_000_000 or want > self.cash:
                     continue
                 cid = self.next_id()
                 orders.append({"side": "buy", "client_id": cid, "mint": name,
                                "quote_lamports": str(want),
                                "max_slippage_bps": 1800})
                 self.pending[cid] = (name, "buy", slot, want)
-                self.quota_pending[name] = (400, 400, 320, 240)[urgency]
+                self.quota_pending[name] = 300
                 self.last_quota_probe = slot
                 open_count += 1
-                if urgency < 3:
-                    break       # one quota probe per scan unless desperate
+                open_quota += 1
+                break           # one quota probe per scan
 
         def place_normal():
             nonlocal open_count
-            if slot - self.last_normal_probe < (20 if urgency >= 1 else 45):
+            if slot % 3 != 0:   # v1 scan cadence
                 return
             cands = []
             for name in sorted(self.mints):
                 if name in self.account_pos or self._has_pending(name, "buy"):
                     continue
                 m0 = self.mints[name]
-                if slot - m0.last_slot > 120 or len(m0.buyers) < 6:
-                    continue
-                score = self._entry_score(m0, slot, tier,
-                                          strict=len(self.rt_mints) >= 28)
+                score = self._entry_score(m0, slot)
                 if score is None:
                     continue
-                # breadth first while behind pace: fresh mints win ties
+                # tiny tie-break only: fresh mint over a repeat
                 if name not in self.bought_mints:
-                    score += 0.05 + 0.20 * urgency
+                    score += 0.03
                 elif name in self.rt_mints:
-                    score -= 0.10 + 0.15 * urgency
+                    score -= 0.05
                 cands.append((score, name))
             cands.sort(key=lambda x: (-x[0], x[1]))
-            placed = 0
             for score, name in cands:
-                if len(orders) >= self.max_orders or placed >= 2:
+                if len(orders) >= self.max_orders:
                     break
                 if open_count >= self.max_positions:
+                    break
+                # keep one slot free for the quota sleeve only when
+                # pace is clearly behind; otherwise main may use it
+                # (a fresh main mint banks an RT too)
+                if deficit > 2.0 and \
+                        open_count >= self.max_positions - 1:
                     break
                 m = self.mints[name]
                 cap = self.order_cap(m)
                 target = _clamp(eq * 0.14, 0.70 * LAMPORTS, 1.60 * LAMPORTS)
                 target *= (0.75 + 0.45 * _clamp(score, 0.0, 1.0)) * size_scale
-                target *= (1.0, 0.85, 0.70, 0.55)[tier]
                 want = int(min(cap, target, self.cash * 0.35))
                 if want < max(MIN_RT_LAMPORTS, 30_000_000):
                     continue
@@ -585,69 +592,68 @@ class Trader:
                                "quote_lamports": str(want),
                                "max_slippage_bps": 1800})
                 self.pending[cid] = (name, "buy", slot, want)
-                self.last_normal_probe = slot
                 open_count += 1
-                placed += 1
 
-        if urgency >= 2:
-            place_quota()       # breadth cycles fast; normal fills rest
-            place_normal()
-            if open_count < self.max_positions:
-                place_quota()
-        elif urgency == 1:
-            place_normal()
-            if open_count < self.max_positions:
-                place_quota()
-        else:
-            place_normal()
+        place_quota()       # sleeve first when a slot is free
+        place_normal()
         return orders[:self.max_orders]
 
-    def _urgency(self, prog):
-        """Graded pace pressure: completed RTs (+ held fresh mints at
-        0.75, they bank on exit) vs a front-loaded curve to 32 RTs."""
-        held_fresh = sum(1 for n in self.account_pos
-                         if n in self.bought_mints and n not in self.rt_mints)
+    def _quota_deficit(self, prog):
+        """Pace shortfall vs a front-loaded curve to 24 completed RTs.
+        The sleeve stops for good once 24 RTs are complete."""
+        if len(self.rt_mints) >= 24:
+            return 0.0
+        # held quota probes bank within 300 slots (0.9); held main
+        # positions may run for hours, so they count far less (0.35)
+        held = 0.0
+        for n in self.account_pos:
+            if n in self.bought_mints and n not in self.rt_mints:
+                pos = self.positions.get(n)
+                held += 0.9 if (pos and pos.quota) else 0.35
         pending_fresh = sum(1 for v in self.pending.values()
                             if v[1] == "buy" and v[0] not in self.bought_mints
                             and v[0] not in self.account_pos)
-        effective = len(self.rt_mints) + 0.75 * (held_fresh + pending_fresh)
-        expected = 32.0 * (prog ** 0.92) if prog > 0 else 0.0
-        deficit = expected - effective
-        if deficit > 6.0 or (prog > 0.80 and effective < 24) \
-                or (prog > 0.65 and effective < 16):
-            return 3
-        if deficit > 3.0 or (prog > 0.55 and effective < 13):
-            return 2
-        if deficit > 1.2:
-            return 1
-        return 0
+        effective = len(self.rt_mints) + held + 0.5 * pending_fresh
+        # front-loaded: 24 should be banked well before stop-buys
+        expected = 24.0 * (prog ** 0.65) if prog > 0 else 0.0
+        return expected - effective
 
-    def _quota_score(self, m, slot):
-        """Loose-but-sane gate for a tiny fast round-trip probe on the
-        most active fresh mint: buyers>=6, top<=35%, reserve 6-85."""
+    def _quota_score(self, m, slot, prog):
+        """Safest-mint gate for a tiny quota probe: reserve 15-70,
+        buyers>=10, top<=25%, creator<=15%, net-positive flow. Quality
+        over speed — loosened only after 80% of the window."""
         if m.complete or m.real_reserve <= 0 or m.price <= 0:
             return None
+        late = prog > 0.8
         reserve_sol = m.real_reserve / LAMPORTS
-        if not (6.0 <= reserve_sol <= 85.0):
+        lo, hi = (8.0, 80.0) if late else (15.0, 70.0)
+        if not (lo <= reserve_sol <= hi):
             return None
-        if slot - m.last_slot > 60:
+        if slot - m.last_slot > 120:
             return None
         buyers = len(m.buyers)
-        if buyers < 6 or m.total_buy <= 0:
+        if buyers < (6 if late else 10) or m.total_buy <= 0:
             return None
         top_share = m.max_buy / m.total_buy if m.buyers else 1.0
-        if top_share > 0.35 or m.creator_buy / m.total_buy > 0.22:
+        creator_share = m.creator_buy / m.total_buy
+        if top_share > (0.38 if late else 0.25):
+            return None
+        if creator_share > (0.25 if late else 0.15):
             return None
         if slot - m.creator_sold_slot <= 240 and m.creator_sold_sol >= 200_000_000:
             return None
         buy_flow, sell_flow, _ = m.flow(slot, 240)
-        if buy_flow < 0.25 * LAMPORTS:
+        if buy_flow < (0.08 if late else 0.15) * LAMPORTS:
             return None
-        if buy_flow / max(sell_flow, 1) < 0.85:
+        ratio = buy_flow / max(sell_flow, 1)
+        if ratio < (0.85 if late else 1.0):    # net-positive flow
             return None
-        return (buy_flow / LAMPORTS + 0.05 * buyers
-                - 2.0 * top_share
-                + 0.5 * _clamp(buy_flow / max(sell_flow, 1), 0.0, 3.0))
+        sweet = 1.0 - _clamp(abs(reserve_sol - 34.0) / 40.0, 0.0, 1.0)
+        return (0.35 * _clamp(buyers / 50.0, 0.0, 1.0)
+                + 0.25 * _clamp((ratio - 1.0) / 2.0, 0.0, 1.0)
+                + 0.20 * sweet
+                + 0.20 * _clamp(buy_flow / (4 * LAMPORTS), 0.0, 1.0)
+                - 0.60 * top_share - 0.40 * creator_share)
 
     def _flow_flip(self, m, slot):
         buy, sell, _ = m.flow(slot, 120)
@@ -657,55 +663,45 @@ class Trader:
         buy, sell, _ = m.flow(slot, 240)
         return buy < sell * 1.1 or buy < LAMPORTS // 2
 
-    def _entry_score(self, m, slot, tier, strict=False):
-        # strict: quota already banked (>=28 RT) -> original tight gate
-        if strict:
-            tier = 0
+    def _entry_score(self, m, slot):
+        # v1 tight gate, always — pace pressure never loosens the main
+        # strategy; breadth is the quota sleeve's job alone
         if m.complete or m.real_reserve <= 0 or m.price <= 0:
             return None
         reserve_sol = m.real_reserve / LAMPORTS
-        lo, hi = ((10, 74), (7, 80), (6, 83), (6, 85))[tier] \
-            if strict else ((8, 78), (7, 80), (6, 83), (6, 85))[tier]
-        if not (lo <= reserve_sol <= hi):
+        if not (10.0 <= reserve_sol <= 74.0):
             return None
-        if slot - m.last_slot > 120:
+        if slot - m.last_slot > 90:
             return None
-        # (buyers, top, creator, flow, ratio, vwap, momentum-ratio)
-        gate = (14, 0.24, 0.12, 1.2, 1.45, 0.99, 2.4) if strict else (
-            (10, 0.28, 0.16, 0.8, 1.25, 0.97, 1.9),
-            (8, 0.31, 0.18, 0.6, 1.15, 0.95, 1.6),
-            (7, 0.35, 0.20, 0.4, 1.00, 0.92, 1.3),
-            (6, 0.35, 0.22, 0.25, 0.85, 0.88, 1.0))[tier]
         buyers = len(m.buyers)
-        if buyers < gate[0] or m.total_buy <= 0:
+        if buyers < 14 or m.total_buy <= 0:
             return None
         top_share = m.max_buy / m.total_buy if m.buyers else 1.0
         creator_share = m.creator_buy / m.total_buy
-        if top_share > gate[1] or creator_share > gate[2]:
+        if top_share > 0.24 or creator_share > 0.12:
             return None
         if slot - m.creator_sold_slot <= 240 and m.creator_sold_sol >= 200_000_000:
             return None
         buy_flow, sell_flow, buy_tokens = m.flow(slot, 240)
-        if buy_flow < gate[3] * LAMPORTS:
+        if buy_flow < 1.2 * LAMPORTS:
             return None
         ratio = buy_flow / max(sell_flow, 1)
-        if ratio < gate[4]:
+        if ratio < 1.45:
             return None
         # price at/above the flow's own buy VWAP: buyers are in profit
         if buy_tokens > 0:
             vwap = buy_flow / buy_tokens
-            if m.price < vwap * gate[5]:
+            if m.price < vwap * 0.99:
                 return None
         ok, strength = m.reclaim()
         if not ok:
             # strong fresh momentum may substitute for a reclaim
             ago = m.reserve_ago(slot, 200)
-            momentum = ago > 0 and m.real_reserve >= ago * (1.35 if strict else 1.25)
-            if not (momentum and ratio >= gate[6]):
+            momentum = ago > 0 and m.real_reserve >= ago * 1.35
+            if not (momentum and ratio >= 2.4):
                 return None
             strength = 0.15
-        age = slot - m.first_slot
-        if age < 40 and tier == 0:
+        if slot - m.first_slot < 60:
             return None
         sweet = 1.0 - _clamp(abs(reserve_sol - 34.0) / 48.0, 0.0, 1.0)
         score = (0.30 * _clamp((ratio - 1.0) / 2.5, 0.0, 1.0)
