@@ -8,8 +8,16 @@ carrying orders. Deterministic, stdlib only, no clock/random/network.
 Idea: only buy confirmed momentum that has pulled back and reclaimed,
 add size only after the position has earned it (green), bank small
 slices on the way up and let the rest run under a wide trailing stop,
-cut losers fast, and brake on drawdown. The main strategy's gate is
-never loosened. Breadth is a separate, more assertive sleeve: from
+cut losers fast, and brake on drawdown. R5 presses the main strategy
+harder (dev showed the sleeve compliant but main PnL far from the
+paid ranks): probe target ~1.6x with the per-order cap raised to
+0.92% of reserve, more earned adds at tighter spacing once green
+past +30%, per-mint exposure up to 65% of equity once realised
+profit is positive, a slightly wider main gate (12+ buyers, flow
+ratio >= 1.35, reserve 10-78), smaller banks (+80% sells 10%,
++180% sells 15%) and a patient -30% trailing stop that only arms
+after +150%. Stop and drawdown brake are unchanged. Breadth is a
+separate, more assertive sleeve, untouched in R5: from
 5% of the window, completed round trips plus open quota probes are
 paced against a front-loaded curve to 27 distinct mints, and fixed
 0.03 SOL quota probes (max 3 open, no adds, exit +8%/-7%/240 slots,
@@ -146,12 +154,13 @@ class Mint:
 class Position:
     __slots__ = ("mint", "entry_slot", "peak_price", "peak_reserve",
                  "adds", "last_add_slot", "banked", "door_banked",
-                 "bought_lamports", "quota", "quota_timeout")
+                 "bought_lamports", "quota", "quota_timeout", "peak_pnl")
 
     def __init__(self, mint, slot):
         self.mint = mint
         self.entry_slot = slot
         self.peak_price = 0.0
+        self.peak_pnl = 0.0
         self.peak_reserve = 0
         self.adds = 0
         self.last_add_slot = -10 ** 9
@@ -302,6 +311,14 @@ class Trader:
             pos.bought_lamports += quote
             pos.last_add_slot = slot
         elif side == "sell":
+            # realised PnL bookkeeping (R5 exposure gate): proceeds
+            # minus average cost of the tokens sold, from the last
+            # account snapshot; approximate under latency, sign is
+            # what matters
+            held = self.account_pos.get(name)
+            if held and held[0] > 0 and tokens > 0:
+                avg_cost = held[1] / held[0]
+                self.realised += quote - avg_cost * min(tokens, held[0])
             # A round trip counts only when the sell side is complete:
             # cumulative sold tokens cover the bought tokens (partial
             # banks do not count). Account closure is the fallback in
@@ -361,8 +378,15 @@ class Trader:
 
     def order_cap(self, m):
         # stay inside max_order_bps of real reserve, with headroom
+        # (quota sleeve sizing; unchanged in R5)
         bps = min(self.max_order_bps, 100)
         return int(m.real_reserve * bps / 10_000 * 0.84)
+
+    def main_cap(self, m):
+        # R5 main-strategy per-order cap: 0.92% of real reserve,
+        # still inside the 100bps harness cap with latency headroom
+        bps = min(self.max_order_bps, 100)
+        return int(m.real_reserve * bps / 10_000 * 0.92)
 
     def next_id(self):
         self.counter += 1
@@ -404,6 +428,8 @@ class Trader:
             price = m.price if m else 0.0
             mark = tokens * price * 0.9875 if price > 0 else 0.0
             pnl = mark / cost - 1.0 if cost > 0 and mark > 0 else 0.0
+            if pnl > pos.peak_pnl:
+                pos.peak_pnl = pnl
             if price > pos.peak_price:
                 pos.peak_price = price
             if m and m.real_reserve > pos.peak_reserve:
@@ -439,9 +465,12 @@ class Trader:
                 sell_frac = 1.0                     # creator heading out
             elif m and self._flow_flip(m, slot) and pnl < 0.35:
                 sell_frac = 1.0
-            elif pos.peak_price > 0 and price > 0 and pnl >= 0.35 \
-                    and price <= pos.peak_price * 0.74:
-                sell_frac = 1.0                     # trailing let-run stop
+            elif pos.peak_price > 0 and price > 0 and pos.peak_pnl >= 1.50 \
+                    and price <= pos.peak_price * 0.70:
+                # R5 patient trailing: -30% from peak, armed only
+                # after +150% (was -26% from +35%); below that the
+                # reserve/flow-flip cuts still guard the position
+                sell_frac = 1.0
             elif slot - pos.entry_slot > 9_000 and pnl < 0.4:
                 sell_frac = 1.0                     # v1 age cap
             elif slot - pos.entry_slot > 4_500 and -0.13 < pnl < 0.15 \
@@ -449,7 +478,8 @@ class Trader:
                 sell_frac = 1.0                     # recycle dead slot
             else:
                 # bank small slices, keep the runner alive
-                ladder = ((0.80, 0.15), (1.80, 0.20), (3.60, 0.25))
+                # R5: smaller banks (+80% -> 10%, +180% -> 15%)
+                ladder = ((0.80, 0.10), (1.80, 0.15), (3.60, 0.25))
                 while pos.banked < len(ladder) and pnl >= ladder[pos.banked][0]:
                     sell_frac = max(sell_frac, ladder[pos.banked][1])
                     pos.banked += 1
@@ -478,8 +508,6 @@ class Trader:
             pos = self.positions.get(name)
             if not m or not pos or m.complete or cost <= 0 or pos.quota:
                 continue
-            if pos.adds >= 11 or slot - pos.last_add_slot < 8:
-                continue
             if self._has_pending(name, "buy") or self._has_pending(name, "sell"):
                 continue
             price = m.price
@@ -487,18 +515,32 @@ class Trader:
                 continue
             mark = tokens * price * 0.9875
             pnl = mark / cost - 1.0
+            # R5: up to 16 earned adds (was 11); spacing tightens
+            # 8 -> 4 slots once the position is green past +30%
+            if pos.adds >= 16:
+                continue
+            if slot - pos.last_add_slot < (4 if pnl > 0.30 else 8):
+                continue
             buy_flow, sell_flow, _ = m.flow(slot, 240)
             # earned adds: clearly green, or mildly green with surging flow
             if pnl < 0.12 and not (pnl >= 0.04 and buy_flow > sell_flow * 2.2):
                 continue
             if buy_flow < sell_flow * 1.2:
                 continue
-            exposure_cap = eq * (0.55 if pnl >= 0.5 else 0.35)
+            # R5 exposure: 65% of equity per mint once realised
+            # profit is positive and this winner is past +30%;
+            # 55% for a strong winner or any realised profit, else 35%
+            if self.realised > 0 and pnl >= 0.30:
+                exposure_cap = eq * 0.65
+            elif pnl >= 0.5 or self.realised > 0:
+                exposure_cap = eq * 0.55
+            else:
+                exposure_cap = eq * 0.35
             if mark >= exposure_cap:
                 continue
-            cap = self.order_cap(m)
-            want = int(min(cap, eq * 0.14 * size_scale,
-                           exposure_cap - mark, self.cash * 0.45))
+            cap = self.main_cap(m)
+            want = int(min(cap, eq * 0.20 * size_scale,
+                           exposure_cap - mark, self.cash * 0.55))
             if want >= max(MIN_RT_LAMPORTS, 40_000_000):
                 cid = self.next_id()
                 orders.append({"side": "buy", "client_id": cid, "mint": name,
@@ -601,10 +643,13 @@ class Trader:
                 if deficit > 2.0 and main_count >= 3:
                     break
                 m = self.mints[name]
-                cap = self.order_cap(m)
-                target = _clamp(eq * 0.14, 0.70 * LAMPORTS, 1.60 * LAMPORTS)
+                cap = self.main_cap(m)
+                # R5: probe target ~1.6x v1 (0.14->0.22 of equity,
+                # clamp 0.70-1.60 -> 1.12-2.56 SOL); the 0.92%-of-
+                # reserve per-order cap still binds on smaller mints
+                target = _clamp(eq * 0.22, 1.12 * LAMPORTS, 2.56 * LAMPORTS)
                 target *= (0.75 + 0.45 * _clamp(score, 0.0, 1.0)) * size_scale
-                want = int(min(cap, target, self.cash * 0.35))
+                want = int(min(cap, target, self.cash * 0.45))
                 if want < max(MIN_RT_LAMPORTS, 30_000_000):
                     continue
                 cid = self.next_id()
@@ -681,17 +726,18 @@ class Trader:
         return buy < sell * 1.1 or buy < LAMPORTS // 2
 
     def _entry_score(self, m, slot):
-        # v1 tight gate, always — pace pressure never loosens the main
-        # strategy; breadth is the quota sleeve's job alone
+        # R5 main gate, slightly wider than v1 (buyers 14->12, reserve
+        # ceiling 74->78, flow ratio 1.45->1.35); pace pressure still
+        # never loosens it further — breadth is the sleeve's job alone
         if m.complete or m.real_reserve <= 0 or m.price <= 0:
             return None
         reserve_sol = m.real_reserve / LAMPORTS
-        if not (10.0 <= reserve_sol <= 74.0):
+        if not (10.0 <= reserve_sol <= 78.0):
             return None
         if slot - m.last_slot > 90:
             return None
         buyers = len(m.buyers)
-        if buyers < 14 or m.total_buy <= 0:
+        if buyers < 12 or m.total_buy <= 0:
             return None
         top_share = m.max_buy / m.total_buy if m.buyers else 1.0
         creator_share = m.creator_buy / m.total_buy
@@ -703,7 +749,7 @@ class Trader:
         if buy_flow < 1.2 * LAMPORTS:
             return None
         ratio = buy_flow / max(sell_flow, 1)
-        if ratio < 1.45:
+        if ratio < 1.35:
             return None
         # price at/above the flow's own buy VWAP: buyers are in profit
         if buy_tokens > 0:
