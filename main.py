@@ -5,18 +5,21 @@ Protocol: read hello, then batch messages (seq/slot/events/marks/fills/
 account) as JSON lines on stdin; answer every batch with one reply line
 carrying orders. Deterministic, stdlib only, no clock/random/network.
 
-Idea: only buy confirmed momentum that has pulled back and reclaimed,
-add size only after the position has earned it (green), bank small
-slices on the way up and let the rest run under a wide trailing stop,
-cut losers fast, and brake on drawdown. R5 presses the main strategy
-harder (dev showed the sleeve compliant but main PnL far from the
-paid ranks): probe target ~1.6x with the per-order cap raised to
-0.92% of reserve, more earned adds at tighter spacing once green
-past +30%, per-mint exposure up to 65% of equity once realised
-profit is positive, a slightly wider main gate (12+ buyers, flow
-ratio >= 1.35, reserve 10-78), smaller banks (+80% sells 10%,
-+180% sells 15%) and a patient -30% trailing stop that only arms
-after +150%. Stop and drawdown brake are unchanged. Breadth is a
+Idea: crowd-dip ladder press. R6 (dev R5: +1.308 SOL, rank ~188,
+compliant, but paid ranks were an order of magnitude larger with
+far more fills/mints): a wider main gate (11+ buyers, flow
+ratio >= 1.25, reserve 7-82, pullback-then-reclaim, crowd-dip
+reclaim, or fresh momentum), scout probes at a 0.95%-of-reserve
+per-order cap, and a two-sided ladder of up to 40 adds per mint --
+strength adds while green and dip adds on healthy pullbacks with
+flow reclaim (including harvest-rebuy after a bank) -- so a proven
+winner can reach 85-95% of equity while an unproven mint stays
+near 25%. Large banks near +90%/+200%/+350%/+600% (30-35% each),
+trailing keep ~80-82% of peak price after a big green peak, fast
+slot recycling for stale non-winners (age caps 900-2600 slots),
+cuts on stop/reserve collapse/creator sell/flow flip, and a looser
+drawdown brake (size half past 18%, no new probes past 30%).
+Breadth is a
 separate, more assertive sleeve, untouched in R5: from
 5% of the window, completed round trips plus open quota probes are
 paced against a front-loaded curve to 27 distinct mints, and fixed
@@ -125,8 +128,8 @@ class Mint:
         return found
 
     def reclaim(self):
-        """(ok, strength): pullback 4-30% from a prior peak, then recovery
-        back near/above that peak; or a clean breakout at the highs."""
+        """(ok, strength): pullback 3-45% from a prior peak, then recovery
+        toward that peak; or a clean breakout at the highs."""
         if len(self.hist) < 6 or self.real_reserve <= 0:
             return False, 0.0
         recent = self.hist[-420:]
@@ -142,19 +145,39 @@ class Mint:
             trough = min(r for _, r in recent[peak_i:])
             pullback = 1.0 - trough / peak
             recovery = cur / trough - 1.0 if trough > 0 else 0.0
-            if 0.04 <= pullback <= 0.32 and cur >= peak * 0.93 and recovery >= 0.05:
+            if 0.03 <= pullback <= 0.45 and cur >= peak * 0.88 and recovery >= 0.04:
                 return True, _clamp(recovery, 0.0, 0.6)
         # breakout: at/near highs with the reserve still climbing
         ago = self.reserve_ago(self.last_slot, 140)
-        if cur >= peak * 0.995 and ago > 0 and cur >= ago * 1.18:
+        if cur >= peak * 0.985 and ago > 0 and cur >= ago * 1.10:
             return True, 0.25
+        return False, 0.0
+
+    def dip_reclaim(self, slot):
+        """Crowd dip: reserve well below its recent peak but turning
+        back up off the trough (the ladder's preferred entry zone)."""
+        if len(self.hist) < 6 or self.real_reserve <= 0:
+            return False, 0.0
+        recent = self.hist[-600:]
+        peak = max(r for _, r in recent)
+        trough = min(r for _, r in recent[-300:])
+        cur = self.real_reserve
+        if peak <= 0 or trough <= 0:
+            return False, 0.0
+        depth = 1.0 - cur / peak
+        bounce = cur / trough - 1.0
+        ago = self.reserve_ago(slot, 60)
+        rising = ago > 0 and cur >= ago * 1.05
+        if 0.10 <= depth <= 0.42 and bounce >= 0.06 and rising:
+            return True, _clamp(depth, 0.0, 0.45)
         return False, 0.0
 
 
 class Position:
     __slots__ = ("mint", "entry_slot", "peak_price", "peak_reserve",
                  "adds", "last_add_slot", "banked", "door_banked",
-                 "bought_lamports", "quota", "quota_timeout", "peak_pnl")
+                 "bought_lamports", "quota", "quota_timeout", "peak_pnl",
+                 "last_buy_price")
 
     def __init__(self, mint, slot):
         self.mint = mint
@@ -169,6 +192,7 @@ class Position:
         self.bought_lamports = 0
         self.quota = False       # small fast round-trip probe
         self.quota_timeout = 240
+        self.last_buy_price = 0.0  # ladder rung reference (main only)
 
 
 class Trader:
@@ -310,6 +334,9 @@ class Trader:
                 pos.adds += 1
             pos.bought_lamports += quote
             pos.last_add_slot = slot
+            _m = self.mints.get(name)
+            if _m and _m.price > 0:
+                pos.last_buy_price = _m.price
         elif side == "sell":
             # realised PnL bookkeeping (R5 exposure gate): proceeds
             # minus average cost of the tokens sold, from the last
@@ -383,10 +410,10 @@ class Trader:
         return int(m.real_reserve * bps / 10_000 * 0.84)
 
     def main_cap(self, m):
-        # R5 main-strategy per-order cap: 0.92% of real reserve,
+        # R6 main-strategy per-order cap: 0.95% of real reserve,
         # still inside the 100bps harness cap with latency headroom
         bps = min(self.max_order_bps, 100)
-        return int(m.real_reserve * bps / 10_000 * 0.92)
+        return int(m.real_reserve * bps / 10_000 * 0.95)
 
     def next_id(self):
         self.counter += 1
@@ -449,37 +476,45 @@ class Trader:
                 # non-winner to free a quota slot, never a runner
                 sell_frac = 1.0
                 rotated = True
-            elif m and m.real_reserve >= 81 * LAMPORTS:
+            elif m and m.real_reserve >= 82 * LAMPORTS:
                 sell_frac = 1.0
             elif m and m.real_reserve >= 76 * LAMPORTS and not pos.door_banked:
-                sell_frac = 0.5
+                sell_frac = 0.40
                 pos.door_banked = True
-            elif cost > 0 and mark > 0 and pnl <= -0.13:
-                sell_frac = 1.0
+            elif cost > 0 and mark > 0 and pnl <= -0.12:
+                sell_frac = 1.0                     # stop loss
             elif (m and pos.peak_reserve > 0
-                  and m.real_reserve < pos.peak_reserve * 0.88
+                  and m.real_reserve < pos.peak_reserve * 0.78
                   and pnl < 0.8):
-                sell_frac = 1.0                     # reclaim failed
+                sell_frac = 1.0                     # reserve collapse
             elif m and slot - m.creator_sold_slot <= 30 \
-                    and m.creator_sold_sol >= 300_000_000 and pnl < 0.8:
+                    and m.creator_sold_sol >= 250_000_000 and pnl < 0.5:
                 sell_frac = 1.0                     # creator heading out
-            elif m and self._flow_flip(m, slot) and pnl < 0.35:
+            elif m and self._flow_flip(m, slot) and pnl < 0.5:
                 sell_frac = 1.0
-            elif pos.peak_price > 0 and price > 0 and pos.peak_pnl >= 1.50 \
-                    and price <= pos.peak_price * 0.70:
-                # R5 patient trailing: -30% from peak, armed only
-                # after +150% (was -26% from +35%); below that the
-                # reserve/flow-flip cuts still guard the position
+            elif pos.peak_price > 0 and price > 0 and pos.peak_pnl >= 1.0 \
+                    and price <= pos.peak_price * 0.82:
+                # R6 trailing: keep ~83% of peak price after a
+                # +100% peak (harvest-rebuy may re-enter the dip)
                 sell_frac = 1.0
-            elif slot - pos.entry_slot > 9_000 and pnl < 0.4:
-                sell_frac = 1.0                     # v1 age cap
-            elif slot - pos.entry_slot > 4_500 and -0.13 < pnl < 0.15 \
+            elif pos.peak_price > 0 and price > 0 and pos.peak_pnl >= 0.5 \
+                    and price <= pos.peak_price * 0.80:
+                sell_frac = 1.0                     # keep ~80% of peak
+            elif slot - pos.entry_slot > 2_600 and pnl < 0.4:
+                sell_frac = 1.0                     # fast age cap
+            elif slot - pos.entry_slot > 1_800 and pnl < 0.15:
+                sell_frac = 1.0                     # stale non-winner
+            elif slot - pos.entry_slot > 900 and pnl < 0.02 \
                     and m and self._flow_weak(m, slot):
                 sell_frac = 1.0                     # recycle dead slot
+            elif slot - pos.entry_slot > 600 and -0.05 < pnl < 0.05 \
+                    and m and self._flow_weak(m, slot):
+                sell_frac = 1.0                     # flat + no flow
             else:
-                # bank small slices, keep the runner alive
-                # R5: smaller banks (+80% -> 10%, +180% -> 15%)
-                ladder = ((0.80, 0.10), (1.80, 0.15), (3.60, 0.25))
+                # R6 harvest: bank a large fraction near +85%,
+                # again at each further multiple, keep a runner
+                ladder = ((0.90, 0.35), (2.00, 0.30),
+                          (3.50, 0.30), (6.00, 0.35))
                 while pos.banked < len(ladder) and pnl >= ladder[pos.banked][0]:
                     sell_frac = max(sell_frac, ladder[pos.banked][1])
                     pos.banked += 1
@@ -491,10 +526,11 @@ class Trader:
                                "max_slippage_bps": 2000})
                 self.pending[cid] = (name, "sell", slot, amount)
 
-        if stop_buys or flatten or dd > 0.28:
+        if stop_buys or flatten or dd > 0.30:
             return orders[:self.max_orders]
 
-        size_scale = 0.5 if dd > 0.15 else 1.0
+        # R6 DD brake, looser than R5 but far under the 50% guardrail
+        size_scale = 0.5 if dd > 0.18 else 0.75 if dd > 0.12 else 1.0
         open_count = len(self.account_pos) + sum(
             1 for v in self.pending.values()
             if v[1] == "buy" and v[0] not in self.account_pos)
@@ -515,38 +551,58 @@ class Trader:
                 continue
             mark = tokens * price * 0.9875
             pnl = mark / cost - 1.0
-            # R5: up to 16 earned adds (was 11); spacing tightens
-            # 8 -> 4 slots once the position is green past +30%
-            if pos.adds >= 16:
+            # R6 ladder: up to 40 adds, short spacing. Two rungs:
+            # strength adds while green, dip adds on a healthy
+            # pullback from the position peak with flow reclaim
+            # (harvest-rebuy after a bank is the same rung deeper).
+            if pos.adds >= 40:
                 continue
-            if slot - pos.last_add_slot < (4 if pnl > 0.30 else 8):
+            if slot - pos.last_add_slot < (3 if pnl > 0.30 else 5):
                 continue
             buy_flow, sell_flow, _ = m.flow(slot, 240)
-            # earned adds: clearly green, or mildly green with surging flow
-            if pnl < 0.12 and not (pnl >= 0.04 and buy_flow > sell_flow * 2.2):
+            ratio = buy_flow / max(sell_flow, 1)
+            dip = (pos.peak_price > 0
+                   and price <= pos.peak_price * 0.88)
+            deep_dip = (pos.peak_price > 0
+                        and price <= pos.peak_price * 0.82)
+            strength = pnl >= 0.08 and ratio >= 1.50
+            # dip rung only on a mint already proven green: an
+            # unproven dip is a falling knife, not a ladder rung
+            dip_add = (dip and pnl >= -0.05 and pos.peak_pnl >= 0.25
+                       and ratio >= 1.25 and buy_flow >= 400_000_000
+                       and m.real_reserve >= pos.peak_reserve * 0.75)
+            rebuy = (pos.banked > 0 and deep_dip and pnl >= -0.05
+                     and ratio >= 1.20 and buy_flow >= 300_000_000)
+            if not (strength or dip_add or rebuy):
                 continue
-            if buy_flow < sell_flow * 1.2:
-                continue
-            # R5 exposure: 65% of equity per mint once realised
-            # profit is positive and this winner is past +30%;
-            # 55% for a strong winner or any realised profit, else 35%
-            if self.realised > 0 and pnl >= 0.30:
-                exposure_cap = eq * 0.65
-            elif pnl >= 0.5 or self.realised > 0:
-                exposure_cap = eq * 0.55
+            # ladder rung spacing in price: next rung at least
+            # ~6% below or ~8% above the last buy, or 40 slots on
+            if pos.last_buy_price > 0 and slot - pos.last_add_slot < 40:
+                if not (price <= pos.last_buy_price * 0.94
+                        or price >= pos.last_buy_price * 1.08):
+                    continue
+            # R6 exposure: proven winner 85-95% of equity, green
+            # 60%, unproven/dip-only 40% (cash cap still binds)
+            if pnl >= 0.5 or pos.banked > 0:
+                exposure_cap = eq * 0.95
+            elif pnl >= 0.20 or pos.peak_pnl >= 0.5:
+                exposure_cap = eq * 0.85
+            elif pnl >= 0.0:
+                exposure_cap = eq * 0.45
             else:
-                exposure_cap = eq * 0.35
+                exposure_cap = eq * 0.25
             if mark >= exposure_cap:
                 continue
             cap = self.main_cap(m)
-            want = int(min(cap, eq * 0.20 * size_scale,
-                           exposure_cap - mark, self.cash * 0.55))
+            want = int(min(cap, eq * 0.22 * size_scale,
+                           exposure_cap - mark, self.cash * 0.75))
             if want >= max(MIN_RT_LAMPORTS, 40_000_000):
                 cid = self.next_id()
                 orders.append({"side": "buy", "client_id": cid, "mint": name,
                                "quote_lamports": str(want),
                                "max_slippage_bps": 1800})
                 self.pending[cid] = (name, "buy", slot, want)
+                pos.last_buy_price = price
 
         # ---- new probes: main strategy (v1 gate, never loosened) ----
         # plus a separate quota sleeve that only runs behind pace.
@@ -608,7 +664,7 @@ class Trader:
 
         def place_normal():
             nonlocal open_count
-            if slot % 3 != 0:   # v1 scan cadence
+            if slot % 2 != 0:   # R6 scan cadence
                 return
             cands = []
             for name in sorted(self.mints):
@@ -620,9 +676,9 @@ class Trader:
                     continue
                 # tiny tie-break only: fresh mint over a repeat
                 if name not in self.bought_mints:
-                    score += 0.03
+                    score += 0.02
                 elif name in self.rt_mints:
-                    score -= 0.05
+                    score -= 0.02
                 cands.append((score, name))
             cands.sort(key=lambda x: (-x[0], x[1]))
             # reserve up to 2 slots for the quota sleeve while pace
@@ -644,12 +700,12 @@ class Trader:
                     break
                 m = self.mints[name]
                 cap = self.main_cap(m)
-                # R5: probe target ~1.6x v1 (0.14->0.22 of equity,
-                # clamp 0.70-1.60 -> 1.12-2.56 SOL); the 0.92%-of-
-                # reserve per-order cap still binds on smaller mints
-                target = _clamp(eq * 0.22, 1.12 * LAMPORTS, 2.56 * LAMPORTS)
+                # R6 scout probe: bigger target, but the 0.95%-of-
+                # reserve per-order cap binds on most mints; the
+                # ladder adds are what build real exposure
+                target = _clamp(eq * 0.34, 1.80 * LAMPORTS, 4.50 * LAMPORTS)
                 target *= (0.75 + 0.45 * _clamp(score, 0.0, 1.0)) * size_scale
-                want = int(min(cap, target, self.cash * 0.45))
+                want = int(min(cap, target, self.cash * 0.60))
                 if want < max(MIN_RT_LAMPORTS, 30_000_000):
                     continue
                 cid = self.next_id()
@@ -719,52 +775,58 @@ class Trader:
 
     def _flow_flip(self, m, slot):
         buy, sell, _ = m.flow(slot, 120)
-        return sell > LAMPORTS and sell > buy * 1.8
+        return sell > 1.5 * LAMPORTS and sell > buy * 2.2
 
     def _flow_weak(self, m, slot):
         buy, sell, _ = m.flow(slot, 240)
         return buy < sell * 1.1 or buy < LAMPORTS // 2
 
     def _entry_score(self, m, slot):
-        # R5 main gate, slightly wider than v1 (buyers 14->12, reserve
-        # ceiling 74->78, flow ratio 1.45->1.35); pace pressure still
-        # never loosens it further — breadth is the sleeve's job alone
+        # R6 main gate, wider: buyers>=11, reserve 7-82,
+        # top<=30%, creator<=16%, buy flow>=1.0 SOL, ratio>=1.25.
+        # Three entry shapes: pullback-reclaim, crowd-dip reclaim
+        # (deeper, ratio>=1.10 suffices), fresh momentum.
         if m.complete or m.real_reserve <= 0 or m.price <= 0:
             return None
         reserve_sol = m.real_reserve / LAMPORTS
-        if not (10.0 <= reserve_sol <= 78.0):
+        if not (7.0 <= reserve_sol <= 82.0):
             return None
-        if slot - m.last_slot > 90:
+        if slot - m.last_slot > 60:
             return None
         buyers = len(m.buyers)
-        if buyers < 12 or m.total_buy <= 0:
+        if buyers < 11 or m.total_buy <= 0:
             return None
         top_share = m.max_buy / m.total_buy if m.buyers else 1.0
         creator_share = m.creator_buy / m.total_buy
-        if top_share > 0.24 or creator_share > 0.12:
+        if top_share > 0.30 or creator_share > 0.16:
             return None
         if slot - m.creator_sold_slot <= 240 and m.creator_sold_sol >= 200_000_000:
             return None
         buy_flow, sell_flow, buy_tokens = m.flow(slot, 240)
-        if buy_flow < 1.2 * LAMPORTS:
+        if buy_flow < 1.0 * LAMPORTS:
             return None
         ratio = buy_flow / max(sell_flow, 1)
-        if ratio < 1.35:
-            return None
-        # price at/above the flow's own buy VWAP: buyers are in profit
+        # price near/above the flow's own buy VWAP: buyers not buried
         if buy_tokens > 0:
             vwap = buy_flow / buy_tokens
-            if m.price < vwap * 0.99:
+            if m.price < vwap * 0.92:
                 return None
         ok, strength = m.reclaim()
-        if not ok:
-            # strong fresh momentum may substitute for a reclaim
-            ago = m.reserve_ago(slot, 200)
-            momentum = ago > 0 and m.real_reserve >= ago * 1.35
-            if not (momentum and ratio >= 2.4):
+        if ok:
+            if ratio < 1.25:
                 return None
-            strength = 0.15
-        if slot - m.first_slot < 60:
+        else:
+            dip_ok, depth = m.dip_reclaim(slot)
+            if dip_ok and ratio >= 1.10:
+                strength = depth
+            else:
+                # fresh momentum may substitute for a reclaim/dip
+                ago = m.reserve_ago(slot, 200)
+                momentum = ago > 0 and m.real_reserve >= ago * 1.18
+                if not (momentum and ratio >= 1.6):
+                    return None
+                strength = 0.15
+        if slot - m.first_slot < 35:
             return None
         sweet = 1.0 - _clamp(abs(reserve_sol - 34.0) / 48.0, 0.0, 1.0)
         score = (0.30 * _clamp((ratio - 1.0) / 2.5, 0.0, 1.0)

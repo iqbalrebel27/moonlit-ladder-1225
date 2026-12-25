@@ -7,15 +7,19 @@
 Deterministic stdlib-only paper trader for the pumpfun-replay/v2 harness
 (hello/batch/orders over JSON lines, 10 SOL paper capital).
 
-Strategy: confirmed-momentum reclaim entries (12+ unique buyers, low
-concentration, buy-flow dominance at ratio >= 1.35, reserve 10-78 SOL,
-price above flow VWAP, pullback then reclaim) sized ~1.6x with a
-0.92%-of-reserve per-order cap, up to 16 earned adds only while a
-position is green (spacing tightens past +30%, per-mint exposure up to
-65% of equity once realised profit is positive), small profit banks
-at +80% (10%) / +180% (15%) / +360% (25%) with the remainder let run
-under a patient -30% trailing stop armed after +150%, fast cuts on
-stop/flow-flip/creator-sell/reclaim failure, and a drawdown brake.
+Strategy: crowd-dip ladder press. Wider entries (11+ unique buyers,
+low concentration, buy-flow ratio >= 1.25, reserve 7-82 SOL, price
+near flow VWAP; pullback-reclaim, crowd-dip reclaim, or fresh
+momentum) with scout probes at a 0.95%-of-reserve per-order cap, and
+a two-sided ladder of up to 40 adds per mint: strength adds while
+green with surging flow, dip adds only on mints already proven green
+(including harvest-rebuy after a bank), per-mint exposure up to
+85-95% of equity for a proven winner and ~25% unproven. Large banks
+near +90% (35%) / +200% (30%) / +350% (30%) / +600% (35%), trailing
+keep ~80-82% of peak price after a big green peak, fast slot
+recycling for stale non-winners, cuts on stop/reserve
+collapse/creator sell/flow flip, and a drawdown brake (size half
+past 18%, no new probes past 30%).
 Breadth is a separate sleeve, unchanged from the compliant version:
 from 5% of the window, completed round trips plus open quota probes are
 paced against a front-loaded curve to 27 distinct mints, and fixed
